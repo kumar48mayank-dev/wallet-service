@@ -78,6 +78,7 @@
               <label>Amount in paise<input name="amount" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="e.g. 500" required></label>
               <button class="button primary form-button" type="submit">Transfer funds <span aria-hidden="true">→</span></button>
             </fieldset>
+            <p class="form-feedback" id="transfer-feedback" role="status" aria-atomic="true"></p>
           </form>
         </section>
 
@@ -92,6 +93,7 @@
               <label>Amount in paise<input name="amount" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="e.g. 1,000" required></label>
               <button class="button secondary form-button" type="submit">Add funds <span aria-hidden="true">＋</span></button>
             </fieldset>
+            <p class="form-feedback" id="deposit-feedback" role="status" aria-atomic="true"></p>
           </form>
         </section>
       </div>

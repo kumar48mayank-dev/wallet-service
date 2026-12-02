@@ -91,6 +91,9 @@ input, select { min-width: 0; width: 100%; min-height: 41px; border: 1px solid #
 input::placeholder { color: #687c72; }
 input:disabled, select:disabled { background-color: #f4f6f2; }
 .form-button { width: 100%; margin-top: 2px; }
+.form-feedback { margin: 0; }
+.form-feedback:not(:empty) { margin-top: 10px; padding: 9px 11px; border: 1px solid #c6dfcc; border-left: 3px solid #367f62; border-radius: 8px; background: #e9f5e9; color: #24513a; font-size: .85rem; line-height: 1.45; }
+.form-feedback.error { border-color: #eecfc6; border-left-color: var(--red); background: #fff1ec; color: var(--red); }
 .site-footer { display: flex; justify-content: flex-end; margin-block: 20px 27px; }
 
 @media (max-width: 800px) {

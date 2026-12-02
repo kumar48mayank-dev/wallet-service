@@ -11,9 +11,11 @@ const ui = {
   empty: document.querySelector("#empty-accounts"),
   deposit: document.querySelector("#deposit-form"),
   depositFields: document.querySelector("#deposit-fields"),
+  depositFeedback: document.querySelector("#deposit-feedback"),
   depositAccount: document.querySelector("#deposit-account"),
   transfer: document.querySelector("#transfer-form"),
   transferFields: document.querySelector("#transfer-fields"),
+  transferFeedback: document.querySelector("#transfer-feedback"),
   from: document.querySelector("#transfer-from"),
   to: document.querySelector("#transfer-to"),
   activity: document.querySelector("#activity-list"),
@@ -76,10 +78,10 @@ function renderControls() {
   ui.transferFields.disabled = !active || busy || accounts.length < 2;
 }
 
-function notice(message = "", failed = false) {
-  ui.notice.textContent = message;
-  ui.notice.hidden = !message;
-  ui.notice.classList.toggle("error", failed);
+function notice(message = "", failed = false, region = ui.notice) {
+  if (region === ui.notice) region.hidden = !message;
+  region.classList.toggle("error", failed);
+  region.textContent = message;
 }
 
 function activity(title, description, icon, failed = false) {
@@ -136,11 +138,11 @@ function updateBalance(id, balance) {
   if (account) account.balance_paise = balance;
 }
 
-async function perform(operation, failureTitle) {
+async function perform(operation, failureTitle, feedback = ui.notice) {
   if (busy) return;
   busy = true;
   renderControls();
-  notice();
+  notice("", false, feedback);
   try {
     await operation();
   } catch (error) {
@@ -150,7 +152,7 @@ async function perform(operation, failureTitle) {
       ui.emptyActivity.hidden = false;
     }
     const message = error.status ? error.message : "Could not reach the wallet service. Please try again.";
-    notice(message, true);
+    notice(message, true, feedback);
     if (failureTitle && error.status !== 410) activity(failureTitle, message, "!", true);
   } finally {
     busy = false;
@@ -160,6 +162,8 @@ async function perform(operation, failureTitle) {
 
 ui.start.addEventListener("click", () => perform(async () => {
   applySession(await request("/demo/session", {}, false));
+  notice("", false, ui.transferFeedback);
+  notice("", false, ui.depositFeedback);
   notice("Sandbox started. Try transferring paise from Account A to Account B.");
 }));
 
@@ -192,8 +196,8 @@ ui.deposit.addEventListener("submit", event => {
     ui.deposit.elements.amount.value = "";
     const detail = `${paise.format(amount)} paise added to ${accountName(account)}.`;
     activity("Deposit completed", detail, "↓");
-    notice(detail);
-  }, "Deposit refused");
+    notice(detail, false, ui.depositFeedback);
+  }, "Deposit refused", ui.depositFeedback);
 });
 
 ui.transfer.addEventListener("submit", event => {
@@ -214,8 +218,8 @@ ui.transfer.addEventListener("submit", event => {
     ui.transfer.elements.amount.value = "";
     const detail = `${paise.format(amount)} paise · ${accountName(source)} → ${accountName(destination)}`;
     activity("Transfer completed", detail, "↔");
-    notice("Transfer completed. Both balances are up to date.");
-  }, "Transfer refused");
+    notice(`${paise.format(amount)} paise transferred from ${accountName(source)} to ${accountName(destination)}.`, false, ui.transferFeedback);
+  }, "Transfer refused", ui.transferFeedback);
 });
 
 perform(async () => applySession(await request("/demo/session")));

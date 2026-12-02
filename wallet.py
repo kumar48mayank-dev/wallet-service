@@ -3,8 +3,9 @@ import logging
 import os
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -15,7 +16,9 @@ MAX_BODY_BYTES = 4096
 ACCOUNT_ID = re.compile(r"[0-9a-f]{32}")
 BALANCE_PATH = re.compile(r"/accounts/([0-9a-f]{32})/balance")
 DEPOSIT_PATH = re.compile(r"/accounts/([0-9a-f]{32})/deposits")
+IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._~-]{1,128}")
 LOG = logging.getLogger("wallet")
+Response = tuple[int, dict[str, object]]
 
 
 class WalletError(Exception):
@@ -42,6 +45,14 @@ class Wallet:
                         CHECK (typeof(balance_paise) = 'integer' AND balance_paise >= 0)
                 )
             """)
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS idempotency_requests (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    response_json TEXT NOT NULL
+                )
+            """)
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -50,32 +61,62 @@ class Wallet:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
 
-    def create_account(self) -> str:
-        account_id = uuid4().hex
+    def execute_mutation(
+        self,
+        operation: Callable[[sqlite3.Connection], Response],
+        identity: tuple[str, str] | None,
+    ) -> Response:
         with self.write_transaction() as connection:
-            connection.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
+            if identity is None:
+                return operation(connection)
+
+            key, fingerprint = identity
+            previous = connection.execute(
+                "SELECT fingerprint, status, response_json FROM idempotency_requests WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if previous is not None:
+                if previous[0] != fingerprint:
+                    raise WalletError(
+                        409, "idempotency_conflict", "This key belongs to a different request."
+                    )
+                return previous[1], json.loads(previous[2])
+
+            status, payload = operation(connection)
+            connection.execute(
+                """
+                INSERT INTO idempotency_requests (key, fingerprint, status, response_json)
+                VALUES (?, ?, ?, ?)
+                """,
+                (key, fingerprint, status, json.dumps(payload)),
+            )
+            return status, payload
+
+    def create_account(self, connection: sqlite3.Connection) -> str:
+        account_id = uuid4().hex
+        connection.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
         return account_id
 
     def balance(self, account_id: str) -> int:
         with closing(sqlite3.connect(self.database)) as connection:
             return self.read_balance(connection, account_id)
 
-    def deposit(self, account_id: str, amount: int) -> int:
+    def deposit(self, connection: sqlite3.Connection, account_id: str, amount: int) -> int:
         validate_amount(amount)
-        with self.write_transaction() as connection:
-            balance = self.read_balance(connection, account_id) + amount
-            self.set_balance(connection, account_id, balance)
+        balance = self.read_balance(connection, account_id) + amount
+        self.set_balance(connection, account_id, balance)
         return balance
 
-    def transfer(self, source: str, destination: str, amount: int) -> tuple[int, int]:
+    def transfer(
+        self, connection: sqlite3.Connection, source: str, destination: str, amount: int
+    ) -> tuple[int, int]:
         validate_amount(amount)
         if source == destination:
             raise WalletError(400, "same_account", "Source and destination must differ.")
-        with self.write_transaction() as connection:
-            source_balance = self.read_balance(connection, source) - amount
-            destination_balance = self.read_balance(connection, destination) + amount
-            self.set_balance(connection, source, source_balance)
-            self.set_balance(connection, destination, destination_balance)
+        source_balance = self.read_balance(connection, source) - amount
+        destination_balance = self.read_balance(connection, destination) + amount
+        self.set_balance(connection, source, source_balance)
+        self.set_balance(connection, destination, destination_balance)
         return source_balance, destination_balance
 
     def read_balance(self, connection: sqlite3.Connection, account_id: str) -> int:
@@ -136,31 +177,59 @@ class WalletHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def dispatch(self) -> tuple[int, dict[str, object]]:
+    def dispatch(self) -> Response:
         wallet = self.server.wallet
         if self.command == "GET" and (match := BALANCE_PATH.fullmatch(self.path)):
             account_id = match[1]
             return 200, {"id": account_id, "balance_paise": wallet.balance(account_id)}
         if self.command == "POST":
             if self.path == "/accounts":
-                self.read_json(set(), allow_empty=True)
-                return 201, {"id": wallet.create_account(), "balance_paise": 0}
+                data = self.read_json(set(), allow_empty=True)
+                return self.write_post(data, lambda connection: (
+                    201, {"id": wallet.create_account(connection), "balance_paise": 0}
+                ))
             if match := DEPOSIT_PATH.fullmatch(self.path):
                 account_id = match[1]
                 data = self.read_json({"amount_paise"})
-                balance = wallet.deposit(account_id, validate_amount(data["amount_paise"]))
-                return 200, {"id": account_id, "balance_paise": balance}
+                amount = validate_amount(data["amount_paise"])
+
+                def deposit(connection: sqlite3.Connection) -> Response:
+                    balance = wallet.deposit(connection, account_id, amount)
+                    return 200, {"id": account_id, "balance_paise": balance}
+
+                return self.write_post(data, deposit)
             if self.path == "/transfers":
                 data = self.read_json({"from_account_id", "to_account_id", "amount_paise"})
                 source = self.account_id(data["from_account_id"])
                 destination = self.account_id(data["to_account_id"])
                 amount = validate_amount(data["amount_paise"])
-                source_balance, destination_balance = wallet.transfer(source, destination, amount)
-                return 200, {
-                    "from_balance_paise": source_balance,
-                    "to_balance_paise": destination_balance,
-                }
+
+                def transfer(connection: sqlite3.Connection) -> Response:
+                    source_balance, destination_balance = wallet.transfer(
+                        connection, source, destination, amount
+                    )
+                    return 200, {
+                        "from_balance_paise": source_balance,
+                        "to_balance_paise": destination_balance,
+                    }
+
+                return self.write_post(data, transfer)
         raise WalletError(404, "route_not_found", "Route does not exist.")
+
+    def write_post(
+        self, data: dict[str, object], operation: Callable[[sqlite3.Connection], Response]
+    ) -> Response:
+        keys = self.headers.get_all("Idempotency-Key", [])
+        identity = None
+        if keys:
+            if len(keys) != 1 or IDEMPOTENCY_KEY.fullmatch(keys[0]) is None:
+                raise WalletError(
+                    400, "invalid_idempotency_key",
+                    "Send one key of 1–128 ASCII letters, digits, or characters from ._~-.",
+                )
+            canonical = json.dumps([self.path, data], sort_keys=True, separators=(",", ":"))
+            identity = keys[0], sha256(canonical.encode("utf-8")).hexdigest()
+        return self.server.wallet.execute_mutation(operation, identity)
 
     def read_json(self, fields: set[str], allow_empty: bool = False) -> dict[str, object]:
         lengths = self.headers.get_all("Content-Length", [])

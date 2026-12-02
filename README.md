@@ -25,6 +25,12 @@ Error responses include a machine-readable `error` code. A missing account retur
 
 SQLite serializes writers. A transfer acquires the write lock before reading either balance, then commits both updates in one transaction. If either update fails, SQLite rolls back the transaction. Each balance read sees committed data.
 
+## Safe retries
+
+Send an `Idempotency-Key` header on any POST, using a fresh key for each intended operation. A key may contain 1–128 ASCII letters, digits, or characters from `._~-`. A retry with the same key, endpoint, and JSON values returns the original status and body, even after a restart. JSON field order does not affect matching. Reusing a successful key with a different endpoint or payload returns `409 idempotency_conflict`.
+
+SQLite records the key and original response in the same transaction as the mutation. A refused request leaves the key available for a retry. Successful keys persist for the lifetime of the database. Startup adds the idempotency table to existing databases automatically.
+
 ## One thing I’d change
 
-Add idempotency keys to POST requests. I’d store the key, request fingerprint, and response in the same transaction as the balance change so a retry after a lost response can safely return the original result.
+Add an append-only ledger so each balance can be reconciled against its deposits and transfers.

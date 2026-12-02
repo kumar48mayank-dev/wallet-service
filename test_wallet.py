@@ -27,12 +27,15 @@ class WalletApiTests(unittest.TestCase):
         self.thread.join()
 
     def request(
-        self, method: str, path: str, data: dict[str, object] | None = None
+        self, method: str, path: str, data: dict[str, object] | None = None,
+        *, key: str | None = None,
     ) -> tuple[int, dict[str, object]]:
         connection = HTTPConnection(*self.server.server_address, timeout=10)
         try:
             body = None if data is None else json.dumps(data)
             headers = {} if data is None else {"Content-Type": "application/json"}
+            if key is not None:
+                headers["Idempotency-Key"] = key
             connection.request(method, path, body, headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
@@ -61,12 +64,14 @@ class WalletApiTests(unittest.TestCase):
         assert isinstance(balance, int)
         return balance
 
-    def transfer(self, source: str, destination: str, amount: int) -> tuple[int, dict[str, object]]:
+    def transfer(
+        self, source: str, destination: str, amount: int, *, key: str | None = None
+    ) -> tuple[int, dict[str, object]]:
         return self.request("POST", "/transfers", {
             "from_account_id": source,
             "to_account_id": destination,
             "amount_paise": amount,
-        })
+        }, key=key)
 
     def test_transfer_debits_source_and_credits_destination(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -119,3 +124,57 @@ class WalletApiTests(unittest.TestCase):
         self.stop_server()
         self.start_server()
         self.assertEqual((self.balance(source), self.balance(destination)), (60, 40))
+
+    def test_account_creation_replays_the_same_account(self) -> None:
+        first = self.request("POST", "/accounts", key="create-1")
+        self.assertEqual(first[0], 201)
+        self.assertEqual(self.request("POST", "/accounts", {}, key="create-1"), first)
+        self.assertNotEqual(self.create_account(), first[1]["id"])
+
+    def test_deposit_replays_original_result_and_rejects_key_reuse(self) -> None:
+        account_id = self.create_account()
+        path = f"/accounts/{account_id}/deposits"
+        first = self.request("POST", path, {"amount_paise": 100}, key="deposit-1")
+        self.assertEqual(first, (200, {"id": account_id, "balance_paise": 100}))
+        self.assertEqual(self.request("POST", path, {"amount_paise": 25})[0], 200)
+        self.assertEqual(self.request("POST", path, {"amount_paise": 100}, key="deposit-1"), first)
+        for route, data in ((path, {"amount_paise": 200}), ("/accounts", {})):
+            with self.subTest(route=route):
+                status, payload = self.request("POST", route, data, key="deposit-1")
+                self.assertEqual((status, payload["error"]), (409, "idempotency_conflict"))
+        self.assertEqual(self.balance(account_id), 125)
+
+    def test_concurrent_duplicate_transfer_commits_once_and_replays_after_restart(self) -> None:
+        source, destination = self.create_account(), self.create_account()
+        self.deposit(source, 500)
+        workers = 6
+        start = Barrier(workers)
+
+        def attempt(_: int) -> tuple[int, dict[str, object]]:
+            start.wait(timeout=10)
+            return self.transfer(source, destination, 75, key="transfer-1")
+
+        expected = (200, {"from_balance_paise": 425, "to_balance_paise": 75})
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            self.assertEqual(list(executor.map(attempt, range(workers))), [expected] * workers)
+        self.stop_server()
+        self.start_server()
+        reordered = {"amount_paise": 75, "to_account_id": destination, "from_account_id": source}
+        self.assertEqual(self.request("POST", "/transfers", reordered, key="transfer-1"), expected)
+        self.assertEqual((self.balance(source), self.balance(destination)), (425, 75))
+
+    def test_refused_transfer_can_be_retried_with_the_same_key(self) -> None:
+        source, destination = self.create_account(), self.create_account()
+        status, payload = self.transfer(source, destination, 75, key="transfer-1")
+        self.assertEqual((status, payload["error"]), (409, "insufficient_funds"))
+        self.deposit(source, 75)
+        self.assertEqual(self.transfer(source, destination, 75, key="transfer-1")[0], 200)
+        self.assertEqual((self.balance(source), self.balance(destination)), (0, 75))
+
+    def test_invalid_key_is_refused_before_mutation(self) -> None:
+        account_id = self.create_account()
+        status, payload = self.request(
+            "POST", f"/accounts/{account_id}/deposits", {"amount_paise": 100}, key="bad key"
+        )
+        self.assertEqual((status, payload["error"]), (400, "invalid_idempotency_key"))
+        self.assertEqual(self.balance(account_id), 0)

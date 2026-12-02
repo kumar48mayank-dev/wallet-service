@@ -2,7 +2,9 @@
 
 A JSON API for accounts and balances in integer paise. Requires Python 3.11 or newer and uses the standard library.
 
-The live health check is public and returns `{"status":"ok"}`. Wallet operations require a bearer token. [Live API health check](https://kumarmayank.pythonanywhere.com/health)
+The public demo lets you open accounts, deposit paise, transfer funds, and inspect balances in a temporary sandbox. Start a demo to get two sample accounts. [Live wallet demo](https://kumarmayank.pythonanywhere.com/)
+
+Use `/health` to check service availability. The standalone wallet API accepts a bearer token when configured.
 
 ## Run locally
 

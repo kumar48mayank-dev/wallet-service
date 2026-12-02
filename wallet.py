@@ -6,7 +6,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.message import Message
 from hashlib import sha256
 from hmac import compare_digest
@@ -14,6 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
+
+from wallet_demo import (
+    DASHBOARD_FILES, DemoFull, DemoSessions, DemoWriteLimit, dashboard_file, read_demo_cookie,
+)
 
 
 MAX_BALANCE = (1 << 63) - 1
@@ -41,8 +45,12 @@ def validate_amount(value: object) -> int:
 
 
 class Wallet:
-    def __init__(self, database: Path) -> None:
+    def __init__(
+        self, database: Path, *, account_limit: int | None = None, amount_limit: int = MAX_BALANCE
+    ) -> None:
         self.database = database
+        self.account_limit = account_limit
+        self.amount_limit = amount_limit
         with self.write_transaction() as connection:
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS accounts (
@@ -140,6 +148,10 @@ class Wallet:
             return status, payload
 
     def create_account(self, connection: sqlite3.Connection) -> str:
+        if self.account_limit is not None:
+            total = connection.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+            if total >= self.account_limit:
+                raise WalletError(409, "account_limit", "This demo has reached its account limit.")
         account_id = uuid4().hex
         connection.execute("INSERT INTO accounts (id) VALUES (?)", (account_id,))
         return account_id
@@ -148,12 +160,21 @@ class Wallet:
         with closing(sqlite3.connect(self.database)) as connection:
             return self.read_balance(connection, account_id)
 
+    def list_accounts(self) -> list[dict[str, object]]:
+        with closing(sqlite3.connect(self.database)) as connection:
+            return [
+                {"id": account_id, "balance_paise": balance}
+                for account_id, balance in connection.execute(
+                    "SELECT id, balance_paise FROM accounts ORDER BY rowid"
+                )
+            ]
+
     def check_database(self) -> None:
         with closing(sqlite3.connect(self.database)) as connection:
             connection.execute("SELECT id FROM ledger_events LIMIT 1").fetchone()
 
     def deposit(self, connection: sqlite3.Connection, account_id: str, amount: int) -> int:
-        validate_amount(amount)
+        self.check_amount(amount)
         balance = self.read_balance(connection, account_id) + amount
         self.set_balance(connection, account_id, balance)
         connection.execute(
@@ -165,7 +186,7 @@ class Wallet:
     def transfer(
         self, connection: sqlite3.Connection, source: str, destination: str, amount: int
     ) -> tuple[int, int]:
-        validate_amount(amount)
+        self.check_amount(amount)
         if source == destination:
             raise WalletError(400, "same_account", "Source and destination must differ.")
         source_balance = self.read_balance(connection, source) - amount
@@ -180,6 +201,13 @@ class Wallet:
             (source, destination, amount),
         )
         return source_balance, destination_balance
+
+    def check_amount(self, amount: int) -> None:
+        validate_amount(amount)
+        if amount > self.amount_limit:
+            raise WalletError(
+                400, "demo_amount_limit", f"Enter at most {self.amount_limit:,} paise for a demo operation."
+            )
 
     def read_balance(self, connection: sqlite3.Connection, account_id: str) -> int:
         row = connection.execute(
@@ -201,10 +229,20 @@ class Wallet:
         )
 
 
+def demo_wallet(database: Path) -> Wallet:
+    wallet = Wallet(database, account_limit=12, amount_limit=1_000_000)
+    with wallet.write_transaction() as connection:
+        source = wallet.create_account(connection)
+        wallet.create_account(connection)
+        wallet.deposit(connection, source, 10_000)
+    return wallet
+
+
 class WalletServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], wallet: Wallet, api_token: str = "") -> None:
         self.wallet = wallet
         self.api_token = api_token
+        self.demos = DemoSessions(demo_wallet)
         super().__init__(address, WalletHandler)
 
 
@@ -216,10 +254,17 @@ class WalletRequest:
     path: str
     headers: Message
     rfile: BinaryIO
+    demos: DemoSessions[Wallet] | None = None
 
     def respond(self) -> tuple[int, list[tuple[str, str]], bytes]:
+        extra_headers: list[tuple[str, str]] = []
         try:
-            status, payload = self.dispatch()
+            if self.command == "GET" and self.path in DASHBOARD_FILES:
+                return dashboard_file(self.path)
+            if self.demos is not None and self.path.startswith("/demo/"):
+                status, payload = self.dispatch_demo(self.demos, extra_headers)
+            else:
+                status, payload = self.dispatch()
         except WalletError as error:
             status = error.status
             payload = {"error": error.code, "message": str(error)}
@@ -239,7 +284,44 @@ class WalletRequest:
         ]
         if status == 401:
             headers.append(("WWW-Authenticate", "Bearer"))
+        headers.extend(extra_headers)
         return status, headers, body
+
+    def dispatch_demo(
+        self, demos: DemoSessions[Wallet], extra_headers: list[tuple[str, str]]
+    ) -> Response:
+        if self.command == "POST" and self.headers.get_all("X-Wallet-Demo", []) != ["1"]:
+            raise WalletError(403, "demo_header_required", "Open the demo page to submit changes.")
+        token = read_demo_cookie(self.headers)
+        if self.path == "/demo/session":
+            if self.command == "POST":
+                self.read_json(set(), allow_empty=True)
+                try:
+                    session = demos.start(token)
+                except DemoFull:
+                    raise WalletError(503, "demo_busy", "The demo is full. Please try again later.") from None
+                extra_headers.append(("Set-Cookie", demos.cookie(session)))
+                return 200, {"active": True, "accounts": session.wallet.list_accounts()}
+            if self.command == "GET":
+                session = demos.find(token)
+                accounts = [] if session is None else session.wallet.list_accounts()
+                return 200, {"active": session is not None, "accounts": accounts}
+
+        path = self.path.removeprefix("/demo")
+        is_read = self.command == "GET" and BALANCE_PATH.fullmatch(path) is not None
+        is_write = self.command == "POST" and (
+            path in {"/accounts", "/transfers"} or DEPOSIT_PATH.fullmatch(path) is not None
+        )
+        if not (is_read or is_write):
+            raise WalletError(404, "route_not_found", "Route does not exist.")
+        try:
+            session = demos.find(token, write=is_write)
+        except DemoWriteLimit:
+            raise WalletError(429, "demo_limit", "This demo has reached its operation limit.") from None
+        if session is None:
+            raise WalletError(410, "demo_expired", "This demo has expired. Start a new sandbox.")
+        request = replace(self, wallet=session.wallet, api_token="", path=path, demos=None)
+        return request.dispatch()
 
     def dispatch(self) -> Response:
         wallet = self.wallet
@@ -350,7 +432,7 @@ class WalletHandler(BaseHTTPRequestHandler):
     def handle_request(self) -> None:
         request = WalletRequest(
             self.server.wallet, self.server.api_token, self.command,
-            self.path, self.headers, self.rfile,
+            self.path, self.headers, self.rfile, self.server.demos,
         )
         status, headers, body = request.respond()
         self.send_response(status)

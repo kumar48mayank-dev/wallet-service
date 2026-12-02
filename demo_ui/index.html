@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6f1">
+  <meta name="description" content="Try account creation, deposits, transfers and balance updates in a temporary wallet sandbox.">
+  <title>Wallet service · Interactive demo</title>
+  <link rel="stylesheet" href="/demo.css">
+  <script src="/demo.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        Wallet service
+      </a>
+      <a class="repo-link" href="https://github.com/kumar48mayank-dev/wallet-service">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">Wallet sandbox</h1>
+        <p>Open accounts, deposit paise, and move funds between wallets in a private demo session.</p>
+        <button id="start-demo" class="button primary" type="button">Start demo <span aria-hidden="true">→</span></button>
+      </div>
+      <div class="hero-aside">
+        <div class="session-status" id="session-status"><span aria-hidden="true"></span><span id="session-label">Demo ready</span></div>
+        <p>Demo funds only. Your sandbox lasts up to 30 minutes.</p>
+      </div>
+    </section>
+
+    <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+
+    <div class="workspace">
+      <div class="account-column">
+        <section class="panel accounts-panel" aria-labelledby="accounts-title">
+          <div class="panel-heading">
+            <div>
+              <h2 id="accounts-title">Accounts</h2>
+              <p>Current balances in paise</p>
+            </div>
+            <div class="account-actions">
+              <button id="refresh-accounts" class="button secondary compact" type="button" disabled>Refresh</button>
+              <button id="new-account" class="button secondary compact" type="button" disabled><span aria-hidden="true">＋</span> New account</button>
+            </div>
+          </div>
+          <div id="empty-accounts" class="empty-accounts">
+            <span class="empty-mark" aria-hidden="true">₹</span>
+            <strong>Your demo accounts will appear here</strong>
+            <p>Start with two accounts and 10,000 paise to try a transfer.</p>
+          </div>
+          <div class="accounts-list" id="accounts-list" aria-live="polite"></div>
+        </section>
+
+        <section class="panel activity-panel" aria-labelledby="activity-title">
+          <div class="panel-heading"><h2 id="activity-title">Recent activity</h2></div>
+          <p class="empty-activity" id="empty-activity">Deposits, transfers, and refusals will appear here.</p>
+          <ul class="activity-list" id="activity-list" aria-live="polite"></ul>
+        </section>
+      </div>
+
+      <div class="forms-column">
+        <section class="panel form-panel" aria-labelledby="transfer-title">
+          <div class="panel-heading">
+            <div><h2 id="transfer-title">Transfer</h2><p>Move funds between two accounts.</p></div>
+            <span class="panel-icon" aria-hidden="true">↔</span>
+          </div>
+          <form id="transfer-form">
+            <fieldset id="transfer-fields" disabled>
+              <div class="field-grid">
+                <label>From<select id="transfer-from" name="source" required></select></label>
+                <label>To<select id="transfer-to" name="destination" required></select></label>
+              </div>
+              <label>Amount in paise<input name="amount" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="e.g. 500" required></label>
+              <button class="button primary form-button" type="submit">Transfer funds <span aria-hidden="true">→</span></button>
+            </fieldset>
+          </form>
+        </section>
+
+        <section class="panel form-panel" aria-labelledby="deposit-title">
+          <div class="panel-heading">
+            <div><h2 id="deposit-title">Deposit</h2><p>Add demo funds to an account.</p></div>
+            <span class="panel-icon" aria-hidden="true">↓</span>
+          </div>
+          <form id="deposit-form">
+            <fieldset id="deposit-fields" disabled>
+              <label>Account<select id="deposit-account" name="account" required></select></label>
+              <label>Amount in paise<input name="amount" type="number" min="1" max="1000000" step="1" inputmode="numeric" placeholder="e.g. 1,000" required></label>
+              <button class="button secondary form-button" type="submit">Add funds <span aria-hidden="true">＋</span></button>
+            </fieldset>
+          </form>
+        </section>
+      </div>
+    </div>
+
+    <footer class="site-footer"><a href="/health">Service health <span aria-hidden="true">↗</span></a></footer>
+  </main>
+</body>
+</html>

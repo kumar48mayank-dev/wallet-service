@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
-from wsgiref.types import WSGIEnvironment
+from wsgiref.types import WSGIApplication, WSGIEnvironment
 from wsgiref.util import setup_testing_defaults
 
 from wallet import MAX_BALANCE, Wallet, WalletServer, reconciliation_errors
@@ -259,6 +259,69 @@ class WalletApiTests(unittest.TestCase):
         self.assertEqual(reconciliation_errors(self.database), {})
 
 class WalletWsgiTests(unittest.TestCase):
+    def wsgi_request(
+        self, application: WSGIApplication, method: str, path: str,
+        *, payload: dict[str, object] | None = None, headers: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str], bytes]:
+        environ: WSGIEnvironment = {"REQUEST_METHOD": method, "PATH_INFO": path}
+        setup_testing_defaults(environ)
+        for name, value in (headers or {}).items():
+            environ["HTTP_" + name.upper().replace("-", "_")] = value
+        if payload is not None:
+            body = json.dumps(payload).encode()
+            environ["CONTENT_TYPE"] = "application/json"
+            environ["CONTENT_LENGTH"] = str(len(body))
+            environ["wsgi.input"] = BytesIO(body)
+        response: list[tuple[str, dict[str, str]]] = []
+
+        def start_response(status: str, headers: list[tuple[str, str]]) -> None:
+            response.append((status, dict(headers)))
+
+        body = b"".join(application(environ, start_response))
+        status, response_headers = response[0]
+        return status, response_headers, body
+
+    def test_public_demo_is_isolated_and_refuses_overdrafts(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory) / "wsgi.sqlite3"
+        application = create_application(database, "t" * 32)
+        status, headers, html = self.wsgi_request(application, "GET", "/")
+        self.assertEqual(status, "200 OK")
+        self.assertIn("text/html", headers["Content-Type"])
+        self.assertIn(b"Wallet sandbox", html)
+
+        status, _, _ = self.wsgi_request(application, "POST", "/demo/session", payload={})
+        self.assertEqual(status, "403 Forbidden")
+        demo_header = {"X-Wallet-Demo": "1"}
+        _, headers, body = self.wsgi_request(
+            application, "POST", "/demo/session", payload={}, headers=demo_header
+        )
+        self.assertIn("; HttpOnly; SameSite=Strict; Secure", headers["Set-Cookie"])
+        sandbox = demo_header | {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+        source, destination = json.loads(body)["accounts"]
+        self.assertEqual((source["balance_paise"], destination["balance_paise"]), (10_000, 0))
+        balance_path = f"/accounts/{source['id']}/balance"
+        _, different, _ = self.wsgi_request(application, "POST", "/demo/session", headers=demo_header)
+        other = {"Cookie": different["Set-Cookie"].split(";", 1)[0]}
+        status, _, _ = self.wsgi_request(application, "GET", "/demo" + balance_path, headers=other)
+        self.assertEqual(status, "404 Not Found")
+        self.assertEqual(self.wsgi_request(application, "GET", balance_path, headers=sandbox)[0],
+                         "401 Unauthorized")
+
+        data = {"from_account_id": source["id"], "to_account_id": destination["id"], "amount_paise": 250}
+        headers = sandbox | {"Idempotency-Key": "transfer-once"}
+        first = self.wsgi_request(application, "POST", "/demo/transfers", payload=data, headers=headers)
+        self.assertEqual(first[0], "200 OK")
+        self.assertEqual(self.wsgi_request(application, "POST", "/demo/transfers", payload=data, headers=headers), first)
+        data["amount_paise"] = 20_000
+        refused, _, body = self.wsgi_request(
+            application, "POST", "/demo/transfers", payload=data, headers=sandbox
+        )
+        self.assertEqual((refused, json.loads(body)["error"]), ("409 Conflict", "insufficient_funds"))
+        _, _, body = self.wsgi_request(application, "GET", "/demo/session", headers=sandbox)
+        self.assertEqual([account["balance_paise"] for account in json.loads(body)["accounts"]], [9750, 250])
+        self.assertEqual(Wallet(database).list_accounts(), [])
+
     def test_wsgi_health_authentication_and_idempotency(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
         database = Path(directory) / "wsgi.sqlite3"
@@ -269,24 +332,13 @@ class WalletWsgiTests(unittest.TestCase):
             method: str, path: str, *, payload: dict[str, object] | None = None,
             authorized: bool = True, key: str | None = None,
         ) -> tuple[str, dict[str, object]]:
-            environ: WSGIEnvironment = {"REQUEST_METHOD": method, "PATH_INFO": path}
-            setup_testing_defaults(environ)
+            headers: dict[str, str] = {}
             if authorized:
-                environ["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+                headers["Authorization"] = f"Bearer {token}"
             if key is not None:
-                environ["HTTP_IDEMPOTENCY_KEY"] = key
-            if payload is not None:
-                body = json.dumps(payload).encode()
-                environ["CONTENT_TYPE"] = "application/json"
-                environ["CONTENT_LENGTH"] = str(len(body))
-                environ["wsgi.input"] = BytesIO(body)
-            response: list[str] = []
-
-            def start_response(status: str, headers: list[tuple[str, str]]) -> None:
-                response.append(status)
-
-            body = b"".join(application(environ, start_response))
-            return response[0], json.loads(body)
+                headers["Idempotency-Key"] = key
+            status, _, body = self.wsgi_request(application, method, path, payload=payload, headers=headers)
+            return status, json.loads(body)
 
         self.assertEqual(request("GET", "/health", authorized=False), ("200 OK", {"status": "ok"}))
         self.assertEqual(request("POST", "/accounts", authorized=False)[0], "401 Unauthorized")

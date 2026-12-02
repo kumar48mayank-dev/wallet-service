@@ -8,10 +8,12 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
+from unittest.mock import patch
 from wsgiref.types import WSGIApplication, WSGIEnvironment
 from wsgiref.util import setup_testing_defaults
 
-from wallet import MAX_BALANCE, Wallet, WalletServer, reconciliation_errors
+from wallet_core import IDEMPOTENCY_CLEANUP_BATCH, MAX_BALANCE, IdempotencySettings, Wallet, reconciliation_errors
+from wallet_http import WalletServer
 from wallet_wsgi import create_application
 
 
@@ -84,11 +86,30 @@ class WalletApiTests(unittest.TestCase):
     def test_transfer_debits_source_and_credits_destination(self) -> None:
         source, destination = self.create_account(), self.create_account()
         self.deposit(source, 500)
-        self.assertEqual(
-            self.transfer(source, destination, 175),
-            (200, {"from_balance_paise": 325, "to_balance_paise": 175}),
-        )
+        status, receipt = self.transfer(source, destination, 175)
+        self.assertEqual((status, receipt["from_balance_paise"]), (200, 325))
+        self.assertEqual(set(receipt), {"from_balance_paise", "transfer_id"})
+        self.assertRegex(str(receipt["transfer_id"]), r"^[0-9a-f]{32}$")
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute("SELECT transfer_id FROM ledger_events WHERE kind = 'transfer'").fetchone()
+            self.assertEqual(row, (receipt["transfer_id"],))
         self.assertEqual((self.balance(source), self.balance(destination)), (325, 175))
+
+    def test_public_routes_ignore_queries_and_head_has_no_body(self) -> None:
+        self.server.api_token = "t" * 32
+        connection = HTTPConnection(*self.server.server_address, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request("GET", "/?utm_source=linkedin")
+        page = connection.getresponse()
+        self.assertEqual(page.status, 200)
+        self.assertIn(b"Wallet sandbox", page.read())
+        connection.request("GET", "/health?probe=1")
+        health = connection.getresponse()
+        self.assertEqual((health.status, json.load(health)), (200, {"status": "ok"}))
+        connection.request("HEAD", "/")
+        head = connection.getresponse()
+        self.assertEqual((head.status, head.read()), (200, b""))
+        self.assertEqual(head.getheader("Content-Length"), page.getheader("Content-Length"))
 
     def test_transfer_with_insufficient_funds_preserves_both_balances(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -164,9 +185,12 @@ class WalletApiTests(unittest.TestCase):
             start.wait(timeout=10)
             return self.transfer(source, destination, 75, key="transfer-1")
 
-        expected = (200, {"from_balance_paise": 425, "to_balance_paise": 75})
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            self.assertEqual(list(executor.map(attempt, range(workers))), [expected] * workers)
+            results = list(executor.map(attempt, range(workers)))
+        expected = results[0]
+        self.assertEqual((expected[0], expected[1]["from_balance_paise"]), (200, 425))
+        self.assertEqual(set(expected[1]), {"from_balance_paise", "transfer_id"})
+        self.assertEqual(results, [expected] * workers)
         self.stop_server()
         self.start_server()
         reordered = {"amount_paise": 75, "to_account_id": destination, "from_account_id": source}
@@ -177,6 +201,31 @@ class WalletApiTests(unittest.TestCase):
             self.assertEqual(connection.execute("""
                 SELECT kind, source_id, destination_id, amount_paise FROM ledger_events ORDER BY id
             """).fetchall(), [("deposit", None, source, 500), ("transfer", source, destination, 75)])
+
+    def test_legacy_cached_transfer_redacts_recipient_and_replays_once(self) -> None:
+        source, destination = self.create_account(), self.create_account()
+        self.deposit(source, 100)
+        self.assertEqual(self.transfer(source, destination, 25, key="legacy")[0], 200)
+        legacy = json.dumps({"from_balance_paise": 75, "to_balance_paise": 25})
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("UPDATE idempotency_requests SET response_json = ? WHERE key = 'legacy'", (legacy,))
+        status, receipt = self.transfer(source, destination, 25, key="legacy")
+        self.assertEqual((status, receipt["from_balance_paise"]), (200, 75))
+        self.assertEqual(set(receipt), {"from_balance_paise", "transfer_id"})
+        self.assertEqual(self.transfer(source, destination, 25, key="legacy"), (status, receipt))
+        self.assertEqual((self.balance(source), self.balance(destination)), (75, 25))
+
+    def test_retry_expiry_is_checked_even_before_cleanup(self) -> None:
+        self.server.wallet.idempotency = IdempotencySettings(ttl_seconds=60)
+        account = self.create_account()
+        path = f"/accounts/{account}/deposits"
+        body = {"amount_paise": 100}
+        with patch("wallet_core.time", return_value=1_000):
+            first = self.request("POST", path, body, key="deposit")
+        with patch("wallet_core.time", return_value=1_059):
+            self.assertEqual(self.request("POST", path, body, key="deposit"), first)
+        with patch("wallet_core.time", return_value=1_060):
+            self.assertEqual(self.request("POST", path, body, key="deposit")[1]["balance_paise"], 200)
 
     def test_refused_transfer_can_be_retried_with_the_same_key(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -263,7 +312,8 @@ class WalletWsgiTests(unittest.TestCase):
         self, application: WSGIApplication, method: str, path: str,
         *, payload: dict[str, object] | None = None, headers: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str], bytes]:
-        environ: WSGIEnvironment = {"REQUEST_METHOD": method, "PATH_INFO": path}
+        route, _, query = path.partition("?")
+        environ: WSGIEnvironment = {"REQUEST_METHOD": method, "PATH_INFO": route, "QUERY_STRING": query}
         setup_testing_defaults(environ)
         for name, value in (headers or {}).items():
             environ["HTTP_" + name.upper().replace("-", "_")] = value
@@ -312,6 +362,8 @@ class WalletWsgiTests(unittest.TestCase):
         headers = sandbox | {"Idempotency-Key": "transfer-once"}
         first = self.wsgi_request(application, "POST", "/demo/transfers", payload=data, headers=headers)
         self.assertEqual(first[0], "200 OK")
+        self.assertEqual(set(json.loads(first[2])), {"from_balance_paise", "transfer_id"})
+        application = create_application(database, "t" * 32)
         self.assertEqual(self.wsgi_request(application, "POST", "/demo/transfers", payload=data, headers=headers), first)
         data["amount_paise"] = 20_000
         refused, _, body = self.wsgi_request(
@@ -320,7 +372,35 @@ class WalletWsgiTests(unittest.TestCase):
         self.assertEqual((refused, json.loads(body)["error"]), ("409 Conflict", "insufficient_funds"))
         _, _, body = self.wsgi_request(application, "GET", "/demo/session", headers=sandbox)
         self.assertEqual([account["balance_paise"] for account in json.loads(body)["accounts"]], [9750, 250])
+        _, _, other_body = self.wsgi_request(application, "GET", "/demo/session", headers=other)
+        self.assertEqual([account["balance_paise"] for account in json.loads(other_body)["accounts"]], [10_000, 0])
         self.assertEqual(Wallet(database).list_accounts(), [])
+
+    def test_wsgi_routes_ignore_tracking_parameters_and_head_has_no_body(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        application = create_application(Path(directory) / "wsgi.sqlite3", "t" * 32)
+        status, page_headers, page = self.wsgi_request(application, "GET", "/?utm_source=linkedin")
+        self.assertEqual(status, "200 OK")
+        self.assertIn(b"Wallet sandbox", page)
+        status, _, health = self.wsgi_request(application, "GET", "/health?probe=1")
+        self.assertEqual((status, json.loads(health)), ("200 OK", {"status": "ok"}))
+        status, head_headers, head = self.wsgi_request(application, "HEAD", "/")
+        self.assertEqual((status, head_headers, head), ("200 OK", page_headers, b""))
+
+    def test_expired_sandbox_is_removed_without_reusing_old_cookie(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory) / "wallet.sqlite3"
+        with patch("wallet_demo.time", return_value=1_000):
+            application = create_application(database, "t" * 32)
+            _, headers, _ = self.wsgi_request(application, "POST", "/demo/session", headers={"X-Wallet-Demo": "1"})
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        old_files = list(Path(directory).glob("wallet.sqlite3.demos/session-*.sqlite3"))
+        self.assertEqual(len(old_files), 1)
+        with patch("wallet_demo.time", return_value=2_800):
+            application = create_application(database, "t" * 32)
+            _, _, body = self.wsgi_request(application, "GET", "/demo/session", headers={"Cookie": cookie})
+        self.assertEqual(json.loads(body), {"active": False, "accounts": []})
+        self.assertFalse(old_files[0].exists())
 
     def test_wsgi_health_authentication_and_idempotency(self) -> None:
         directory = self.enterContext(TemporaryDirectory())
@@ -350,3 +430,43 @@ class WalletWsgiTests(unittest.TestCase):
         application = create_application(database, token)
         self.assertEqual(request("POST", path, payload={"amount_paise": 25}, key="wsgi-deposit"), expected)
         self.assertEqual(request("GET", f"/accounts/{account['id']}/balance"), expected)
+
+
+class IdempotencyCleanupTests(unittest.TestCase):
+    def test_cleanup_batches_remove_only_expired_records_after_legacy_migration(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory) / "legacy-cache.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("""
+                CREATE TABLE idempotency_requests (
+                    key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                    status INTEGER NOT NULL, response_json TEXT NOT NULL
+                )
+            """)
+            connection.execute("INSERT INTO idempotency_requests VALUES ('legacy', 'fingerprint', 201, '{}')")
+        with patch("wallet_core.time", return_value=1_000):
+            wallet = Wallet(database, idempotency=IdempotencySettings(ttl_seconds=60))
+        expired = IDEMPOTENCY_CLEANUP_BATCH + 2
+        with closing(sqlite3.connect(database)) as connection, connection:
+            self.assertEqual(connection.execute("SELECT expires_at FROM idempotency_requests").fetchone(), (1060,))
+            connection.executemany(
+                "INSERT INTO idempotency_requests VALUES (?, 'fingerprint', 200, '{}', 1001)",
+                [(f"old-{counter}",) for counter in range(expired)],
+            )
+        with patch("wallet_core.time", return_value=1_001):
+            self.assertEqual(wallet.cleanup_idempotency(), expired)
+            self.assertEqual(wallet.cleanup_idempotency(), 0)
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("SELECT key FROM idempotency_requests").fetchall(), [("legacy",)])
+
+    def test_request_cleanup_runs_once_per_interval(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory) / "wallet.sqlite3"
+        with patch("wallet_core.monotonic", return_value=100):
+            wallet = Wallet(database, idempotency=IdempotencySettings(cleanup_interval_seconds=30))
+        with (patch("wallet_core.time", return_value=1_000),
+              patch.object(wallet, "delete_expired_keys", return_value=0) as delete):
+            for now in (100, 100, 129, 130):
+                with patch("wallet_core.monotonic", return_value=now):
+                    wallet.cleanup_if_due()
+            self.assertEqual(delete.call_count, 2)

@@ -3,15 +3,16 @@ from http import HTTPStatus
 from pathlib import Path
 from wsgiref.types import StartResponse, WSGIApplication, WSGIEnvironment
 
-from wallet import API_TOKEN, Wallet, WalletRequest, demo_wallet
-from wallet_demo import DemoSessions
+from wallet_core import IdempotencySettings, Wallet
+from wallet_demo import demo_sessions
+from wallet_http import API_TOKEN, WalletRequest
 
 
 def create_application(database: Path, api_token: str) -> WSGIApplication:
     if API_TOKEN.fullmatch(api_token) is None:
         raise ValueError("A valid API token is required for WSGI hosting.")
-    wallet = Wallet(database)
-    demos = DemoSessions(demo_wallet, secure=True)
+    wallet = Wallet(database, idempotency=IdempotencySettings.from_environment())
+    demos = demo_sessions(wallet, secure=True)
 
     def application(environ: WSGIEnvironment, start_response: StartResponse) -> list[bytes]:
         headers = Message()
@@ -27,11 +28,9 @@ def create_application(database: Path, api_token: str) -> WSGIApplication:
             value = environ.get(variable)
             if value:
                 headers[name] = value
-        path = environ["PATH_INFO"]
-        if query := environ.get("QUERY_STRING"):
-            path += "?" + query
         request = WalletRequest(
-            wallet, api_token, environ["REQUEST_METHOD"], path, headers, environ["wsgi.input"], demos
+            wallet, api_token, environ["REQUEST_METHOD"], environ["PATH_INFO"],
+            headers, environ["wsgi.input"], demos,
         )
         status, response_headers, body = request.respond()
         start_response(f"{status} {HTTPStatus(status).phrase}", response_headers)

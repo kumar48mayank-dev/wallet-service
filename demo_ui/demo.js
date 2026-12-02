@@ -27,6 +27,8 @@ const time = new Intl.DateTimeFormat(undefined, {hour: "numeric", minute: "2-dig
 let accounts = [];
 let active = false;
 let busy = false;
+let recentActivity = [];
+const activityStorageKey = "wallet-demo-activity";
 
 function element(tag, className, content) {
   const node = document.createElement(tag);
@@ -84,19 +86,41 @@ function notice(message = "", failed = false, region = ui.notice) {
   region.textContent = message;
 }
 
-function activity(title, description, icon, failed = false) {
+function activityRow({title, description, icon, failed, recordedAt}) {
   const row = document.createElement("li");
   const mark = element("span", failed ? "activity-icon error" : "activity-icon", icon);
   mark.setAttribute("aria-hidden", "true");
   const detail = element("span", "activity-detail", "");
   detail.append(element("strong", "", title), element("span", "", description));
-  const now = new Date();
-  const stamp = element("time", "activity-time", time.format(now));
-  stamp.dateTime = now.toISOString();
+  const when = new Date(recordedAt);
+  const stamp = element("time", "activity-time", time.format(when));
+  stamp.dateTime = when.toISOString();
   row.append(mark, detail, stamp);
-  ui.activity.prepend(row);
-  if (ui.activity.children.length > 8) ui.activity.lastElementChild.remove();
-  ui.emptyActivity.hidden = true;
+  return row;
+}
+
+function restoreActivity(sandbox) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(activityStorageKey));
+    return sandbox && saved?.sandbox === sandbox && Array.isArray(saved.events) ? saved.events : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderActivity() {
+  ui.activity.replaceChildren(...recentActivity.map(activityRow));
+  ui.emptyActivity.hidden = recentActivity.length > 0;
+}
+
+function activity(title, description, icon, failed = false) {
+  recentActivity = [{title, description, icon, failed, recordedAt: Date.now()}, ...recentActivity].slice(0, 8);
+  try {
+    sessionStorage.setItem(activityStorageKey, JSON.stringify({sandbox: accounts[0]?.id, events: recentActivity}));
+  } catch {
+    // The current page can still show activity when browser storage is unavailable.
+  }
+  renderActivity();
 }
 
 async function request(path, data, retry = true) {
@@ -127,8 +151,13 @@ async function request(path, data, retry = true) {
 }
 
 function applySession(session) {
+  const previousSandbox = accounts[0]?.id;
   active = session.active;
   accounts = session.accounts;
+  if (accounts[0]?.id !== previousSandbox) {
+    recentActivity = restoreActivity(accounts[0]?.id);
+    renderActivity();
+  }
   renderAccounts();
   renderControls();
 }
@@ -148,8 +177,6 @@ async function perform(operation, failureTitle, feedback = ui.notice) {
   } catch (error) {
     if (error.status === 410) {
       applySession({active: false, accounts: []});
-      ui.activity.replaceChildren();
-      ui.emptyActivity.hidden = false;
     }
     const message = error.status ? error.message : "Could not reach the wallet service. Please try again.";
     notice(message, true, feedback);
@@ -213,12 +240,19 @@ ui.transfer.addEventListener("submit", event => {
       amount_paise: amount,
     });
     updateBalance(source, result.from_balance_paise);
-    updateBalance(destination, result.to_balance_paise);
     renderAccounts();
     ui.transfer.elements.amount.value = "";
     const detail = `${paise.format(amount)} paise · ${accountName(source)} → ${accountName(destination)}`;
     activity("Transfer completed", detail, "↔");
-    notice(`${paise.format(amount)} paise transferred from ${accountName(source)} to ${accountName(destination)}.`, false, ui.transferFeedback);
+    const message = `${paise.format(amount)} paise transferred from ${accountName(source)} to ${accountName(destination)}.`;
+    notice(message, false, ui.transferFeedback);
+    try {
+      const session = await request("/demo/session");
+      applySession(session);
+      if (!session.active) notice(`${message} The sandbox has expired.`, false, ui.transferFeedback);
+    } catch {
+      notice(`${message} Use Refresh to load the recipient’s new balance.`, false, ui.transferFeedback);
+    }
   }, "Transfer refused", ui.transferFeedback);
 });
 

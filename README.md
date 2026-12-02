@@ -1,8 +1,10 @@
 # Wallet service
 
+[![Python tests](https://github.com/kumar48mayank-dev/wallet-service/actions/workflows/tests.yml/badge.svg)](https://github.com/kumar48mayank-dev/wallet-service/actions/workflows/tests.yml)
+
 A JSON API for accounts and balances in integer paise. Requires Python 3.11 or newer and uses the standard library.
 
-The public demo lets you open accounts, deposit paise, transfer funds, and inspect balances in a temporary sandbox. Start a demo to get two sample accounts. [Live wallet demo](https://kumarmayank.pythonanywhere.com/)
+The public demo lets you open accounts, deposit paise, transfer funds, and inspect balances in a 30-minute sandbox. Start a demo to get two sample accounts. Sandbox balances survive server restarts until the session expires. [Live wallet demo](https://kumarmayank.pythonanywhere.com/)
 
 Use `/health` to check service availability. The standalone wallet API accepts a bearer token when configured.
 
@@ -22,7 +24,7 @@ Use `Content-Type: application/json` for requests with a body. Account IDs are t
 | --- | --- | --- |
 | `POST /accounts` | Empty body or `{}` | `201` with `id` and `balance_paise` |
 | `POST /accounts/{id}/deposits` | `{"amount_paise": 500}` | `200` with `id` and `balance_paise` |
-| `POST /transfers` | `{"from_account_id": "SOURCE_ID", "to_account_id": "DESTINATION_ID", "amount_paise": 175}` | `200` with `from_balance_paise` and `to_balance_paise` |
+| `POST /transfers` | `{"from_account_id": "SOURCE_ID", "to_account_id": "DESTINATION_ID", "amount_paise": 175}` | `200` with `from_balance_paise` and `transfer_id` |
 | `GET /accounts/{id}/balance` | Empty body | `200` with `id` and `balance_paise` |
 | `GET /health` | Empty body | `200` with `status` |
 
@@ -34,12 +36,14 @@ SQLite serializes writers. A transfer acquires the write lock before reading eit
 
 ## Safe retries
 
-Send an `Idempotency-Key` header on any POST, using a fresh key for each intended operation. A key may contain 1–128 ASCII letters, digits, or characters from `._~-`. A retry with the same key, endpoint, and JSON values returns the original status and body, even after a restart. JSON field order does not affect matching. Reusing a successful key with a different endpoint or payload returns `409 idempotency_conflict`.
+Send an `Idempotency-Key` header on any POST, using a fresh key for each intended operation. A key may contain 1–128 ASCII letters, digits, or characters from `._~-`. Until the key expires, a retry with the same key, endpoint, and JSON values replays the result, even after a restart. JSON field order does not affect matching. Reusing a live key with a different endpoint or payload returns `409 idempotency_conflict`.
 
-SQLite records the key and original response in the same transaction as the mutation. A refused request leaves the key available for a retry. Successful keys persist for the lifetime of the database. Startup adds the idempotency table to existing databases automatically.
+SQLite records a successful key and its result atomically. Keys expire after 24 hours by default. Treat an expired key as a new request, so only retry an uncertain mutation within the retention window. Configure the window with `WALLET_IDEMPOTENCY_TTL_SECONDS`. Startup grants existing keys one full window. Replays of older transfer receipts follow the new response format.
+
+`python wallet.py --cleanup-idempotency` deletes expired keys from `WALLET_DB` in batches and exits. The running app also cleans one batch on a request at most once every five minutes by default. `WALLET_IDEMPOTENCY_CLEANUP_INTERVAL_SECONDS` sets that interval. An hourly GitHub workflow invokes the hosted health endpoint to trigger cleanup when there is no demo traffic.
 
 ## Hosting
 
-Run `python wallet.py` as a single instance behind an HTTPS proxy. Set `WALLET_HOST=0.0.0.0`, set `WALLET_DB` to a file on a persistent volume, and set `WALLET_API_TOKEN` in the host's secret settings. Use a random token of 32–128 ASCII letters, digits, hyphens, or underscores. The service uses the platform's `PORT` if `WALLET_PORT` is unset. Send `Authorization: Bearer <token>` when calling the wallet endpoints. `/health` is public.
+Run `python wallet.py` as a single instance behind an HTTPS proxy. Set `WALLET_HOST=0.0.0.0`, set `WALLET_DB` to a file on a persistent volume, and set `WALLET_API_TOKEN` in the host's secret settings. The service stores isolated sandboxes beside that file in a directory ending in `.demos`. Use a random token of 32–128 ASCII letters, digits, hyphens, or underscores. The service uses the platform's `PORT` if `WALLET_PORT` is unset. Send `Authorization: Bearer <token>` when calling the wallet endpoints. `/health` is public.
 
 For a managed WSGI host such as PythonAnywhere, use `wallet_wsgi.create_application(database_path, api_token)` as the application factory. Provide an absolute path on persistent storage and load the token from the host's secret settings or a private file outside the repository.

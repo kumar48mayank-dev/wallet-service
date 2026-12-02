@@ -6,10 +6,13 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from email.message import Message
 from hashlib import sha256
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import BinaryIO
 from uuid import uuid4
 
 
@@ -205,17 +208,16 @@ class WalletServer(ThreadingHTTPServer):
         super().__init__(address, WalletHandler)
 
 
-class WalletHandler(BaseHTTPRequestHandler):
-    server: WalletServer
-    timeout = 10
+@dataclass
+class WalletRequest:
+    wallet: Wallet
+    api_token: str
+    command: str
+    path: str
+    headers: Message
+    rfile: BinaryIO
 
-    def do_GET(self) -> None:
-        self.handle_request()
-
-    def do_POST(self) -> None:
-        self.handle_request()
-
-    def handle_request(self) -> None:
+    def respond(self) -> tuple[int, list[tuple[str, str]], bytes]:
         try:
             status, payload = self.dispatch()
         except WalletError as error:
@@ -230,25 +232,25 @@ class WalletHandler(BaseHTTPRequestHandler):
                 LOG.exception("Database request failed")
                 status, payload = 500, {"error": "internal_error"}
         body = json.dumps(payload).encode("utf-8")
-        self.send_response(status)
+        headers = [
+            ("Content-Type", "application/json"),
+            ("Content-Length", str(len(body))),
+            ("Cache-Control", "no-store"),
+        ]
         if status == 401:
-            self.send_header("WWW-Authenticate", "Bearer")
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+            headers.append(("WWW-Authenticate", "Bearer"))
+        return status, headers, body
 
     def dispatch(self) -> Response:
-        wallet = self.server.wallet
+        wallet = self.wallet
         if self.command == "GET" and self.path == "/health":
             wallet.check_database()
             return 200, {"status": "ok"}
-        if self.server.api_token:
+        if self.api_token:
             credentials = self.headers.get_all("Authorization", [])
             scheme, _, token = credentials[0].partition(" ") if len(credentials) == 1 else ("", "", "")
             if scheme.lower() != "bearer" or not compare_digest(
-                token.encode("latin-1"), self.server.api_token.encode("ascii")
+                token.encode("latin-1"), self.api_token.encode("ascii")
             ):
                 raise WalletError(401, "unauthorized", "Send a valid bearer token.")
         if self.command == "GET" and (match := BALANCE_PATH.fullmatch(self.path)):
@@ -301,7 +303,7 @@ class WalletHandler(BaseHTTPRequestHandler):
                 )
             canonical = json.dumps([self.path, data], sort_keys=True, separators=(",", ":"))
             identity = keys[0], sha256(canonical.encode("utf-8")).hexdigest()
-        return self.server.wallet.execute_mutation(operation, identity)
+        return self.wallet.execute_mutation(operation, identity)
 
     def read_json(self, fields: set[str], allow_empty: bool = False) -> dict[str, object]:
         lengths = self.headers.get_all("Content-Length", [])
@@ -333,6 +335,29 @@ class WalletHandler(BaseHTTPRequestHandler):
         if not isinstance(value, str) or ACCOUNT_ID.fullmatch(value) is None:
             raise WalletError(400, "invalid_account_id", "Use the ID returned by account creation.")
         return value
+
+
+class WalletHandler(BaseHTTPRequestHandler):
+    server: WalletServer
+    timeout = 10
+
+    def do_GET(self) -> None:
+        self.handle_request()
+
+    def do_POST(self) -> None:
+        self.handle_request()
+
+    def handle_request(self) -> None:
+        request = WalletRequest(
+            self.server.wallet, self.server.api_token, self.command,
+            self.path, self.headers, self.rfile,
+        )
+        status, headers, body = request.respond()
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         LOG.info("Request completed method=%r status=%s", self.command, code)

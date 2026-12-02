@@ -4,11 +4,15 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
+from wsgiref.types import WSGIEnvironment
+from wsgiref.util import setup_testing_defaults
 
 from wallet import MAX_BALANCE, Wallet, WalletServer, reconciliation_errors
+from wallet_wsgi import create_application
 
 
 class WalletApiTests(unittest.TestCase):
@@ -102,6 +106,7 @@ class WalletApiTests(unittest.TestCase):
         self.assertEqual((status, payload["error"]), (409, "balance_limit"))
         self.assertEqual((self.balance(source), self.balance(destination)), (1, MAX_BALANCE))
         self.assertEqual(reconciliation_errors(self.database), {})
+
 
     def test_concurrent_transfers_conserve_total_and_cannot_overdraw(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -252,3 +257,44 @@ class WalletApiTests(unittest.TestCase):
         self.assertEqual(self.request("POST", path, data, key="deposit-key")[0], 200)
         self.assertEqual(self.balance(account), 25)
         self.assertEqual(reconciliation_errors(self.database), {})
+
+class WalletWsgiTests(unittest.TestCase):
+    def test_wsgi_health_authentication_and_idempotency(self) -> None:
+        directory = self.enterContext(TemporaryDirectory())
+        database = Path(directory) / "wsgi.sqlite3"
+        token = "t" * 32
+        application = create_application(database, token)
+
+        def request(
+            method: str, path: str, *, payload: dict[str, object] | None = None,
+            authorized: bool = True, key: str | None = None,
+        ) -> tuple[str, dict[str, object]]:
+            environ: WSGIEnvironment = {"REQUEST_METHOD": method, "PATH_INFO": path}
+            setup_testing_defaults(environ)
+            if authorized:
+                environ["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+            if key is not None:
+                environ["HTTP_IDEMPOTENCY_KEY"] = key
+            if payload is not None:
+                body = json.dumps(payload).encode()
+                environ["CONTENT_TYPE"] = "application/json"
+                environ["CONTENT_LENGTH"] = str(len(body))
+                environ["wsgi.input"] = BytesIO(body)
+            response: list[str] = []
+
+            def start_response(status: str, headers: list[tuple[str, str]]) -> None:
+                response.append(status)
+
+            body = b"".join(application(environ, start_response))
+            return response[0], json.loads(body)
+
+        self.assertEqual(request("GET", "/health", authorized=False), ("200 OK", {"status": "ok"}))
+        self.assertEqual(request("POST", "/accounts", authorized=False)[0], "401 Unauthorized")
+        status, account = request("POST", "/accounts", key="wsgi-create")
+        self.assertEqual(status, "201 Created")
+        path = f"/accounts/{account['id']}/deposits"
+        expected = "200 OK", {"id": account["id"], "balance_paise": 25}
+        self.assertEqual(request("POST", path, payload={"amount_paise": 25}, key="wsgi-deposit"), expected)
+        application = create_application(database, token)
+        self.assertEqual(request("POST", path, payload={"amount_paise": 25}, key="wsgi-deposit"), expected)
+        self.assertEqual(request("GET", f"/accounts/{account['id']}/balance"), expected)

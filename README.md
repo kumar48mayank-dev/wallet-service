@@ -35,3 +35,5 @@ SQLite records the key and original response in the same transaction as the muta
 ## Hosting
 
 Run `python wallet.py` as a single instance behind an HTTPS proxy. Set `WALLET_HOST=0.0.0.0`, set `WALLET_DB` to a file on a persistent volume, and set `WALLET_API_TOKEN` in the host's secret settings. Use a random token of 32–128 ASCII letters, digits, hyphens, or underscores. The service uses the platform's `PORT` if `WALLET_PORT` is unset. Send `Authorization: Bearer <token>` when calling the wallet endpoints. `/health` is public.
+
+For a managed WSGI host such as PythonAnywhere, use `wallet_wsgi.create_application(database_path, api_token)` as the application factory. Provide an absolute path on persistent storage and load the token from the host's secret settings or a private file outside the repository.

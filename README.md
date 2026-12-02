@@ -1,6 +1,10 @@
 # Wallet service
 
-A local JSON API for accounts and balances in integer paise. Requires Python 3.11 or newer and uses the standard library.
+A JSON API for accounts and balances in integer paise. Requires Python 3.11 or newer and uses the standard library.
+
+The live health check is public and returns `{"status":"ok"}`. Wallet operations require a bearer token. [Live API health check](https://kumarmayank.pythonanywhere.com/health)
+
+## Run locally
 
 ```sh
 python wallet.py

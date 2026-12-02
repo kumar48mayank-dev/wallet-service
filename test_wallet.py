@@ -1,12 +1,14 @@
 import json
+import sqlite3
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Thread
 
-from wallet import MAX_BALANCE, Wallet, WalletServer
+from wallet import MAX_BALANCE, Wallet, WalletServer, reconciliation_errors
 
 
 class WalletApiTests(unittest.TestCase):
@@ -28,7 +30,7 @@ class WalletApiTests(unittest.TestCase):
 
     def request(
         self, method: str, path: str, data: dict[str, object] | None = None,
-        *, key: str | None = None,
+        *, key: str | None = None, token: str | None = None,
     ) -> tuple[int, dict[str, object]]:
         connection = HTTPConnection(*self.server.server_address, timeout=10)
         try:
@@ -36,6 +38,8 @@ class WalletApiTests(unittest.TestCase):
             headers = {} if data is None else {"Content-Type": "application/json"}
             if key is not None:
                 headers["Idempotency-Key"] = key
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
             connection.request(method, path, body, headers)
             response = connection.getresponse()
             return response.status, json.loads(response.read())
@@ -97,6 +101,7 @@ class WalletApiTests(unittest.TestCase):
         status, payload = self.transfer(source, destination, 1)
         self.assertEqual((status, payload["error"]), (409, "balance_limit"))
         self.assertEqual((self.balance(source), self.balance(destination)), (1, MAX_BALANCE))
+        self.assertEqual(reconciliation_errors(self.database), {})
 
     def test_concurrent_transfers_conserve_total_and_cannot_overdraw(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -162,6 +167,11 @@ class WalletApiTests(unittest.TestCase):
         reordered = {"amount_paise": 75, "to_account_id": destination, "from_account_id": source}
         self.assertEqual(self.request("POST", "/transfers", reordered, key="transfer-1"), expected)
         self.assertEqual((self.balance(source), self.balance(destination)), (425, 75))
+        self.assertEqual(reconciliation_errors(self.database), {})
+        with closing(sqlite3.connect(self.database)) as connection:
+            self.assertEqual(connection.execute("""
+                SELECT kind, source_id, destination_id, amount_paise FROM ledger_events ORDER BY id
+            """).fetchall(), [("deposit", None, source, 500), ("transfer", source, destination, 75)])
 
     def test_refused_transfer_can_be_retried_with_the_same_key(self) -> None:
         source, destination = self.create_account(), self.create_account()
@@ -178,3 +188,67 @@ class WalletApiTests(unittest.TestCase):
         )
         self.assertEqual((status, payload["error"]), (400, "invalid_idempotency_key"))
         self.assertEqual(self.balance(account_id), 0)
+
+    def test_ledger_blocks_changes_and_reconciliation_detects_balance_drift(self) -> None:
+        account = self.create_account()
+        self.deposit(account, 100)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            for statement in (
+                "UPDATE ledger_events SET amount_paise = 10",
+                "DELETE FROM ledger_events",
+                """
+                INSERT OR REPLACE INTO ledger_events (id, kind, destination_id, amount_paise)
+                SELECT id, kind, destination_id, 10 FROM ledger_events
+                """,
+            ):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "ledger is append-only"):
+                    connection.execute(statement)
+            connection.execute("UPDATE accounts SET balance_paise = 99 WHERE id = ?", (account,))
+        self.assertEqual(reconciliation_errors(self.database), {account: (99, 100)})
+
+    def test_existing_database_records_one_opening_balance(self) -> None:
+        database = self.database.with_name("legacy.sqlite3")
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute("""
+                CREATE TABLE accounts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    balance_paise INTEGER NOT NULL DEFAULT 0
+                        CHECK (typeof(balance_paise) = 'integer' AND balance_paise >= 0)
+                )
+            """)
+            connection.executemany("INSERT INTO accounts VALUES (?, ?)", [("funded", 250), ("empty", 0)])
+        Wallet(database)
+        Wallet(database)
+        with closing(sqlite3.connect(database)) as connection:
+            self.assertEqual(connection.execute("""
+                SELECT kind, destination_id, amount_paise FROM ledger_events
+            """).fetchall(), [("opening_balance", "funded", 250)])
+        self.assertEqual(reconciliation_errors(database), {})
+
+    def test_hosted_api_protects_wallet_but_allows_health_checks(self) -> None:
+        token = "a" * 32
+        self.server.api_token = token
+        self.assertEqual(self.request("GET", "/health"), (200, {"status": "ok"}))
+        status, payload = self.request("POST", "/accounts", token="wrong")
+        self.assertEqual((status, payload["error"]), (401, "unauthorized"))
+        status, payload = self.request("POST", "/accounts", token=token)
+        self.assertEqual(status, 201)
+        self.assertEqual(self.request("GET", f"/accounts/{payload['id']}/balance")[0], 401)
+
+    def test_ledger_write_failure_rolls_back_balance_and_allows_key_retry(self) -> None:
+        account = self.create_account()
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER fail_ledger BEFORE INSERT ON ledger_events
+                BEGIN SELECT RAISE(ABORT, 'test failure'); END
+            """)
+        path = f"/accounts/{account}/deposits"
+        data = {"amount_paise": 25}
+        with self.assertLogs("wallet", level="ERROR"):
+            self.assertEqual(self.request("POST", path, data, key="deposit-key")[0], 500)
+        self.assertEqual(self.balance(account), 0)
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DROP TRIGGER fail_ledger")
+        self.assertEqual(self.request("POST", path, data, key="deposit-key")[0], 200)
+        self.assertEqual(self.balance(account), 25)
+        self.assertEqual(reconciliation_errors(self.database), {})

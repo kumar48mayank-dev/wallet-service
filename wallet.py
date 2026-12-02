@@ -1,3 +1,4 @@
+import argparse
 import json
 import logging
 import os
@@ -6,6 +7,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from hashlib import sha256
+from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -17,6 +19,7 @@ ACCOUNT_ID = re.compile(r"[0-9a-f]{32}")
 BALANCE_PATH = re.compile(r"/accounts/([0-9a-f]{32})/balance")
 DEPOSIT_PATH = re.compile(r"/accounts/([0-9a-f]{32})/deposits")
 IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+API_TOKEN = re.compile(r"[A-Za-z0-9_-]{32,128}")
 LOG = logging.getLogger("wallet")
 Response = tuple[int, dict[str, object]]
 
@@ -53,10 +56,51 @@ class Wallet:
                     response_json TEXT NOT NULL
                 )
             """)
+            self.initialize_ledger(connection)
+
+    def initialize_ledger(self, connection: sqlite3.Connection) -> None:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'ledger_events'"
+        ).fetchone()
+        if exists is not None:
+            return
+        connection.execute("""
+            CREATE TABLE ledger_events (
+                id INTEGER PRIMARY KEY CHECK (id > 0),
+                kind TEXT NOT NULL CHECK (kind IN ('opening_balance', 'deposit', 'transfer')),
+                source_id TEXT REFERENCES accounts (id),
+                destination_id TEXT NOT NULL REFERENCES accounts (id),
+                amount_paise INTEGER NOT NULL
+                    CHECK (typeof(amount_paise) = 'integer' AND amount_paise > 0),
+                recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CHECK (
+                    (kind = 'transfer' AND source_id IS NOT NULL AND source_id <> destination_id)
+                    OR (kind IN ('opening_balance', 'deposit') AND source_id IS NULL)
+                )
+            )
+        """)
+        connection.execute("""
+            INSERT INTO ledger_events (kind, destination_id, amount_paise)
+            SELECT 'opening_balance', id, balance_paise FROM accounts WHERE balance_paise > 0
+        """)
+        connection.execute("""
+            CREATE TRIGGER ledger_no_update BEFORE UPDATE ON ledger_events
+            BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END
+        """)
+        connection.execute("""
+            CREATE TRIGGER ledger_no_delete BEFORE DELETE ON ledger_events
+            BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END
+        """)
+        connection.execute("""
+            CREATE TRIGGER ledger_no_replace BEFORE INSERT ON ledger_events
+            WHEN EXISTS (SELECT 1 FROM ledger_events WHERE id = NEW.id)
+            BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END
+        """)
 
     @contextmanager
     def write_transaction(self) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("PRAGMA foreign_keys = ON")
             # Acquire the write lock before reading balances that will be changed.
             connection.execute("BEGIN IMMEDIATE")
             yield connection
@@ -101,10 +145,18 @@ class Wallet:
         with closing(sqlite3.connect(self.database)) as connection:
             return self.read_balance(connection, account_id)
 
+    def check_database(self) -> None:
+        with closing(sqlite3.connect(self.database)) as connection:
+            connection.execute("SELECT id FROM ledger_events LIMIT 1").fetchone()
+
     def deposit(self, connection: sqlite3.Connection, account_id: str, amount: int) -> int:
         validate_amount(amount)
         balance = self.read_balance(connection, account_id) + amount
         self.set_balance(connection, account_id, balance)
+        connection.execute(
+            "INSERT INTO ledger_events (kind, destination_id, amount_paise) VALUES ('deposit', ?, ?)",
+            (account_id, amount),
+        )
         return balance
 
     def transfer(
@@ -117,6 +169,13 @@ class Wallet:
         destination_balance = self.read_balance(connection, destination) + amount
         self.set_balance(connection, source, source_balance)
         self.set_balance(connection, destination, destination_balance)
+        connection.execute(
+            """
+            INSERT INTO ledger_events (kind, source_id, destination_id, amount_paise)
+            VALUES ('transfer', ?, ?, ?)
+            """,
+            (source, destination, amount),
+        )
         return source_balance, destination_balance
 
     def read_balance(self, connection: sqlite3.Connection, account_id: str) -> int:
@@ -140,8 +199,9 @@ class Wallet:
 
 
 class WalletServer(ThreadingHTTPServer):
-    def __init__(self, address: tuple[str, int], wallet: Wallet) -> None:
+    def __init__(self, address: tuple[str, int], wallet: Wallet, api_token: str = "") -> None:
         self.wallet = wallet
+        self.api_token = api_token
         super().__init__(address, WalletHandler)
 
 
@@ -171,6 +231,8 @@ class WalletHandler(BaseHTTPRequestHandler):
                 status, payload = 500, {"error": "internal_error"}
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -179,6 +241,16 @@ class WalletHandler(BaseHTTPRequestHandler):
 
     def dispatch(self) -> Response:
         wallet = self.server.wallet
+        if self.command == "GET" and self.path == "/health":
+            wallet.check_database()
+            return 200, {"status": "ok"}
+        if self.server.api_token:
+            credentials = self.headers.get_all("Authorization", [])
+            scheme, _, token = credentials[0].partition(" ") if len(credentials) == 1 else ("", "", "")
+            if scheme.lower() != "bearer" or not compare_digest(
+                token.encode("latin-1"), self.server.api_token.encode("ascii")
+            ):
+                raise WalletError(401, "unauthorized", "Send a valid bearer token.")
         if self.command == "GET" and (match := BALANCE_PATH.fullmatch(self.path)):
             account_id = match[1]
             return 200, {"id": account_id, "balance_paise": wallet.balance(account_id)}
@@ -266,20 +338,65 @@ class WalletHandler(BaseHTTPRequestHandler):
         LOG.info("Request completed method=%r status=%s", self.command, code)
 
 
+def reconciliation_errors(database: Path) -> dict[str, tuple[int | None, int | None]]:
+    database_uri = database.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(database_uri, uri=True)) as connection, connection:
+        # Read balances and events from the same committed snapshot.
+        connection.execute("BEGIN")
+        balances = dict(connection.execute("SELECT id, balance_paise FROM accounts"))
+        expected = dict.fromkeys(balances, 0)
+        for source, destination, amount in connection.execute(
+            "SELECT source_id, destination_id, amount_paise FROM ledger_events ORDER BY id"
+        ):
+            if source is not None:
+                expected[source] = expected.get(source, 0) - amount
+            expected[destination] = expected.get(destination, 0) + amount
+    return {
+        account: (balances.get(account), expected.get(account))
+        for account in balances.keys() | expected.keys()
+        if balances.get(account) != expected.get(account)
+    }
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    parser = argparse.ArgumentParser(description="Run or reconcile the wallet service.")
+    parser.add_argument("--reconcile", action="store_true", help="Check stored balances against the ledger.")
+    args = parser.parse_args()
+    database_path = os.environ.get("WALLET_DB", "wallet.sqlite3")
+    if not database_path:
+        raise SystemExit("WALLET_DB must be nonempty.")
+    if args.reconcile:
+        database = Path(database_path)
+        if not database.is_file():
+            raise SystemExit("WALLET_DB must point to an existing database to reconcile.")
+        try:
+            errors = reconciliation_errors(database)
+        except sqlite3.Error as error:
+            raise SystemExit(f"Could not reconcile wallet balances: {error}") from None
+        if errors:
+            for account, (actual, expected) in sorted(errors.items()):
+                print(f"{account}: stored={actual}, ledger={expected}")
+            raise SystemExit(1)
+        print("All wallet balances match the ledger.")
+        return
+
     host = os.environ.get("WALLET_HOST", "127.0.0.1")
     try:
-        port = int(os.environ.get("WALLET_PORT", "8000"))
+        port = int(os.environ.get("WALLET_PORT", os.environ.get("PORT", "8000")))
         if not 1 <= port <= 65535:
             raise ValueError
     except ValueError:
-        raise SystemExit("WALLET_PORT must be an integer from 1 to 65535.") from None
-    database_path = os.environ.get("WALLET_DB", "wallet.sqlite3")
-    if not host or not database_path:
-        raise SystemExit("WALLET_HOST and WALLET_DB must be nonempty.")
+        raise SystemExit("WALLET_PORT (or PORT) must be an integer from 1 to 65535.") from None
+    if not host:
+        raise SystemExit("WALLET_HOST must be nonempty.")
+    api_token = os.environ.get("WALLET_API_TOKEN", "")
+    if api_token and API_TOKEN.fullmatch(api_token) is None:
+        raise SystemExit("WALLET_API_TOKEN must be 32–128 ASCII letters, digits, hyphens, or underscores.")
+    if not api_token and host.lower() not in {"127.0.0.1", "localhost"}:
+        raise SystemExit("Set WALLET_API_TOKEN when listening outside loopback.")
     try:
-        with WalletServer((host, port), Wallet(Path(database_path))) as server:
+        with WalletServer((host, port), Wallet(Path(database_path)), api_token) as server:
             LOG.info("Wallet listening on http://%s:%d", host, port)
             server.serve_forever()
     except KeyboardInterrupt:

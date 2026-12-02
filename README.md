@@ -6,7 +6,7 @@ A local JSON API for accounts and balances in integer paise. Requires Python 3.1
 python wallet.py
 ```
 
-Run the HTTP integration tests with `python -m unittest -v`. The service listens on `127.0.0.1:8000` and stores balances in `wallet.sqlite3` in the working directory. Override those defaults with `WALLET_HOST`, `WALLET_PORT`, and `WALLET_DB`. Keep the service on loopback because the API has no authentication.
+Run the HTTP integration tests with `python -m unittest -v`. The service listens on `127.0.0.1:8000` and stores balances in `wallet.sqlite3` in the working directory. Override those defaults with `WALLET_HOST`, `WALLET_PORT`, and `WALLET_DB`.
 
 ## API
 
@@ -18,6 +18,7 @@ Use `Content-Type: application/json` for requests with a body. Account IDs are t
 | `POST /accounts/{id}/deposits` | `{"amount_paise": 500}` | `200` with `id` and `balance_paise` |
 | `POST /transfers` | `{"from_account_id": "SOURCE_ID", "to_account_id": "DESTINATION_ID", "amount_paise": 175}` | `200` with `from_balance_paise` and `to_balance_paise` |
 | `GET /accounts/{id}/balance` | Empty body | `200` with `id` and `balance_paise` |
+| `GET /health` | Empty body | `200` with `status` |
 
 Error responses include a machine-readable `error` code. A missing account returns `404 account_not_found`. Invalid amounts and same-account transfers return `400`. Insufficient funds and an overflowing credit return `409` with `insufficient_funds` and `balance_limit`, respectively. A refused transfer preserves both balances.
 
@@ -31,6 +32,6 @@ Send an `Idempotency-Key` header on any POST, using a fresh key for each intende
 
 SQLite records the key and original response in the same transaction as the mutation. A refused request leaves the key available for a retry. Successful keys persist for the lifetime of the database. Startup adds the idempotency table to existing databases automatically.
 
-## One thing I’d change
+## Hosting
 
-Add an append-only ledger so each balance can be reconciled against its deposits and transfers.
+Run `python wallet.py` as a single instance behind an HTTPS proxy. Set `WALLET_HOST=0.0.0.0`, set `WALLET_DB` to a file on a persistent volume, and set `WALLET_API_TOKEN` in the host's secret settings. Use a random token of 32–128 ASCII letters, digits, hyphens, or underscores. The service uses the platform's `PORT` if `WALLET_PORT` is unset. Send `Authorization: Bearer <token>` when calling the wallet endpoints. `/health` is public.
